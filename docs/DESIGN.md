@@ -47,10 +47,19 @@ generates the device's keypair on ftower and hands the PC a single device file:
 3. `install.ps1` fetches `d/<id>.json` (device-specific, secret-bearing) and the signed, fleet-wide
    `client/config.json`. On later runs it reuses `C:\ProgramData\CrowdFleet\device.json` and needs no id.
 
-`-Blob <base64url>` is an alternative to `-Id`: the same device file inline, for when the PC cannot
-reach the operator host but can reach GitHub.
+`-Blob <base64url>` is an alternative to `-Id`: the same device file inline. It needs no host beyond the
+public repository and is the form to use until something serves `d/`.
 
-**Device file** (`d/<id>.json`, never committed):
+**The memorized command.** With `-Name <name> -Octet <n>` the PC generates its **own** keypair, writes its
+own `device.json`, and completes the whole install. Nothing is copied to the PC. The installer prints the
+`SUPPORT_WG_PEERS` entry (`name:public_key:octet`) and puts it on the clipboard; the operator runs
+`hub/cf-device adopt <name> <public_key> <octet> --run` on ftower, and the hourly agent brings the tunnel up
+by itself:
+```powershell
+irm https://farishijazi.github.io/crowd-fleet/install.ps1 -OutFile $env:TEMP\cf.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\cf.ps1 -Name grandma-pc -Octet 101
+```
+
+Device file (`d/<id>.json`, never committed):
 ```json
 {"v":1,"id":"k7qx2m4p","name":"grandma-pc","tunnel_ip":"10.222.0.100",
  "wg_private_key":"<base64>","wg_public_key":"<base64>","created":"2026-12-10T18:00:00Z"}
@@ -91,10 +100,9 @@ with a valid signature.
 
 ## Sources
 
-Files are served from two places; the installer and agent try the first and fall back to the second:
+Files come from GitHub, tried in this order:
 
-1. `https://crowd.fhijazi.com/` (rides the existing `*.fhijazi.com` wildcard and ftower's Traefik; also the
-   only place `d/<id>.json` exists)
+1. `https://farishijazi.github.io/crowd-fleet/` (GitHub Pages on this repository, the primary source)
 2. `https://raw.githubusercontent.com/FarisHijazi/crowd-fleet/main/`
 
 Paths: `install.ps1`, `client/agent.ps1`, `client/agent.sig`, `client/config.json`, `client/config.sig`.
@@ -104,8 +112,9 @@ Paths: `install.ps1`, `client/agent.ps1`, `client/agent.sig`, `client/config.jso
 Idempotent throughout; re-running repairs rather than duplicates.
 
 1. Elevate if needed (the single UAC prompt), then no prompts at all.
-2. Resolve the device file (`-Id`, `-Blob`, or the saved `device.json`), then fetch and **verify** the
-   config. Stop with a clear message and an unchanged machine if either fails.
+2. Resolve the device: `-Id`, `-Blob`, `-Name`/`-Octet` (generate the keypair here), or the saved
+   `device.json`. Then fetch and **verify** the config. Stop with a clear message and an unchanged
+   machine if either fails.
 3. OpenSSH Server capability if missing. Write
    `C:\ProgramData\ssh\administrators_authorized_keys` with every key in `ssh_authorized_keys`, UTF-8
    without BOM, ACL = inheritance removed, full control for `*S-1-5-18` and `*S-1-5-32-544` only
@@ -170,15 +179,18 @@ Each step is independent; one failure is logged and the rest still run.
 * `~/.config/crowd-fleet/devices.json` — ledger: `{id, name, octet, created}` per device. It stores only
   what the hub's `SUPPORT_WG_PEERS` cannot: the id and the device file. Public keys are read from
   `SUPPORT_WG_PEERS`, which stays the hub's single source of truth for peers.
-* `<repo>/d/<id>.json` — device files, unguessable ids, removed by `cf-device prune` after 24 h. A device
-  key lets its holder connect as that one peer, which can originate nothing on the hub.
+* `<repo>/d/<id>.json` — device files, unguessable ids, removed by `cf-device prune` after 24 h. Nothing
+  serves them today; they exist so the operator can re-copy a one-liner. A device key lets its holder connect
+  as that one peer, which can originate nothing on the hub.
 
 ## Applying a peer to the hub is a separate, explicit step
 
 `cf-device new` never changes the hub. It prints the `SUPPORT_WG_PEERS` entry and the command that applies
-it. `cf-device apply <name>` appends the entry to `SUPPORT_WG_PEERS` in `sites/oci/fleet.env` and runs the
-fleet's own WireGuard deploy. It requires the cloud-fleet pin to include PR 3; if the pin is older it
-refuses and says so, because an ignored entry would leave the tunnel permanently unconnected.
+it. `cf-device apply <name>` (or `adopt` for a PC-generated key) appends the entry to `SUPPORT_WG_PEERS` in
+`sites/oci/fleet.env`, brings the generated peer list forward with the fleet's own generator, and runs the
+fleet's WireGuard role, which restarts `wg0` on arm-1 and briefly drops every fleet tunnel: batch new PCs
+into one apply. It requires the cloud-fleet pin to include PR 3; if the pin is older it refuses and says so,
+because an ignored entry would leave the tunnel permanently unconnected.
 
 ## Release procedure
 
