@@ -1,102 +1,118 @@
-# HMAC-SHA256 over canonical JSON, because PS 5.1 has no Ed25519.
-# New agent bytes require a deliberate pin refresh in the repo and installer rerun; the config origin alone cannot authorize code.
-[CmdletBinding()]
-param()
-
-function Get-CanonicalJson($Value) {
-    if ($null -eq $Value) { return 'null' }
-    if ($Value -is [bool]) { return $Value.ToString().ToLowerInvariant() }
-    if ($Value -is [string]) {
-        $s = New-Object Text.StringBuilder
-        [void]$s.Append('"')
-        foreach ($c in $Value.ToCharArray()) {
-            switch ([int]$c) {
-                34 { [void]$s.Append('\"') } 92 { [void]$s.Append('\\') }
-                8 { [void]$s.Append('\b') } 9 { [void]$s.Append('\t') }
-                10 { [void]$s.Append('\n') } 12 { [void]$s.Append('\f') } 13 { [void]$s.Append('\r') }
-                default { if ([int]$c -lt 32) { [void]$s.Append(('\u{0:x4}' -f [int]$c)) } else { [void]$s.Append($c) } }
-            }
-        }
-        [void]$s.Append('"'); return $s.ToString()
-    }
-    if ($Value -is [System.Collections.IDictionary] -or $Value -is [System.Management.Automation.PSCustomObject]) {
-        if ($Value -is [System.Collections.IDictionary]) { [string[]]$keys = @($Value.Keys) } else { [string[]]$keys = @($Value.PSObject.Properties.Name) }
-        [Array]::Sort($keys, [StringComparer]::Ordinal)
-        $parts = foreach ($key in $keys) { (Get-CanonicalJson $key) + ':' + (Get-CanonicalJson $Value.$key) }
-        return '{' + ($parts -join ',') + '}'
-    }
-    if ($Value -is [System.Collections.IEnumerable]) { return '[' + ((@($Value | ForEach-Object { Get-CanonicalJson $_ })) -join ',') + ']' }
-    if ($Value -is [int] -or $Value -is [long]) { return $Value.ToString([Globalization.CultureInfo]::InvariantCulture) }
-    throw 'Unsupported canonical JSON value.'
-}
-function Test-Sha256([byte[]]$Bytes, [string]$Expected) {
-    if ($Expected -notmatch '\A[0-9a-fA-F]{64}\z') { return $false }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '') -ieq $Expected) } finally { $sha.Dispose() }
-}
-function Test-ConfigSignature([byte[]]$Bytes, [string]$Signature, [string]$Key) {
-    if ($Key -notmatch '\A[0-9a-fA-F]{64}\z' -or $Signature -notmatch '\A[0-9a-fA-F]{64}\z') { return $false }
-    [byte[]]$keyBytes = 0..31 | ForEach-Object { [Convert]::ToByte($Key.Substring($_ * 2, 2), 16) }
-    [byte[]]$expected = 0..31 | ForEach-Object { [Convert]::ToByte($Signature.Substring($_ * 2, 2), 16) }
-    $hmac = New-Object Security.Cryptography.HMACSHA256
+param([string]$Base = 'https://farishijazi.github.io/crowd-fleet')
+$script:SigningE = 'AQAB'
+$script:SigningN = 't6xlLWtBfqzOLD7S0SBpwi64Ol9HEj3ipsgTjS2bHxEiQVTbqG+KOeWq0+tVb1DF+5VryIYJGbOnDA+dDKgkUR8xPVa60R13uBj2DRbANvaLKkvDcfBIb2rtoBdT4lH0yZZliukeNGvY3RnvOR9s89YcPhfl4UyIErH/kyQ/Dk1uefs9pIWe1w2nBi4gyFgCe2y5DPgpNs52soybV6a/W+DUz7tGYFRG3XZ0kr1RrrJrpLutgNm3yJH4imRca3vA9sQ/0uIbTN0Uq9ou8OR0AaOCatQ1Fp2dUYdOjTr5ad9fiZ/3cnKGeqORjeKmKvhSY+WBq0RbWyvHFj7MTzecCQ=='
+function Assert-CrowdSignature([byte[]]$Data, [string]$SignatureB64, [string]$E, [string]$N) {
+    $rsa = [Security.Cryptography.RSA]::Create()
     try {
-        $hmac.Key = $keyBytes
-        $actual = $hmac.ComputeHash($Bytes)
-        $difference = 0
-        for ($i = 0; $i -lt 32; $i++) { $difference = $difference -bor ($actual[$i] -bxor $expected[$i]) }
-        return $difference -eq 0
-    } finally { $hmac.Dispose(); [Array]::Clear($keyBytes, 0, $keyBytes.Length) }
+        $p = New-Object Security.Cryptography.RSAParameters
+        $p.Modulus = [Convert]::FromBase64String($N); $p.Exponent = [Convert]::FromBase64String($E)
+        $rsa.ImportParameters($p)
+        return $rsa.VerifyData($Data, [Convert]::FromBase64String($SignatureB64), [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    } catch { return $false } finally { $rsa.Dispose() }
+}
+function Get-DownloadBytes([string]$Url) {
+    if (([uri]$Url).Scheme -ne 'https') { throw 'Downloads require HTTPS.' }
+    if (-not ('CrowdWebClient' -as [type])) {
+        Add-Type @'
+using System;
+using System.Net;
+public class CrowdWebClient : WebClient {
+    protected override WebRequest GetWebRequest(Uri uri) {
+        var request = base.GetWebRequest(uri); request.Timeout = 30000; return request;
+    }
+    protected override WebResponse GetWebResponse(WebRequest request) {
+        var response = (HttpWebResponse)base.GetWebResponse(request);
+        if (response.StatusCode != HttpStatusCode.OK || response.ResponseUri.Scheme != "https") {
+            response.Close(); throw new WebException("Download requires HTTPS and HTTP 200.");
+        }
+        return response;
+    }
+}
+'@ -IgnoreWarnings -WarningAction SilentlyContinue
+    }
+    $client = New-Object CrowdWebClient
+    try { return ,$client.DownloadData($Url) } finally { $client.Dispose() }
+}
+function Get-SignedBytes([string]$Name, [string]$Base, [string]$Root) {
+    $data = $null; $signature = $null
+    foreach ($source in @($Base, 'https://raw.githubusercontent.com/FarisHijazi/crowd-fleet/main')) {
+        try {
+            $data = Get-DownloadBytes ($source.TrimEnd('/') + '/client/' + $Name)
+            $signature = Get-DownloadBytes ($source.TrimEnd('/') + '/client/' + [IO.Path]::GetFileNameWithoutExtension($Name) + '.sig')
+            break
+        } catch { $data = $null; $signature = $null }
+    }
+    if ($null -eq $data) { throw "Could not download $Name and its signature from either source." }
+    if (-not (Assert-CrowdSignature $data ([Text.Encoding]::ASCII.GetString($signature).Trim()) $script:SigningE $script:SigningN)) {
+        $dir = Join-Path $Root 'quarantine'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $dir ("$Name-" + (Get-Date -Format 'yyyyMMddTHHmmssfffffff') + '.bin')), $data)
+        throw "Invalid signature for $Name; quarantined, current file retained."
+    }
+    return ,$data
+}
+function ConvertFrom-FleetConfig([byte[]]$Bytes) {
+    try { $c = [Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xfeff) | ConvertFrom-Json } catch { throw 'Config is not valid JSON.' }
+    if (($c.version -isnot [int] -and $c.version -isnot [long]) -or $c.version -lt 1) { throw 'Invalid config version.' }
+    if ($c.hub_endpoint -notmatch '\A[a-zA-Z0-9][a-zA-Z0-9.-]*:([0-9]{1,5})\z' -or [int]$Matches[1] -notin 1..65535) { throw 'Invalid hub endpoint.' }
+    if ($c.hub_public_key -notmatch '\A[A-Za-z0-9+/]{43}=\z') { throw 'Invalid hub public key.' }
+    if ($c.hub_tunnel_ip -notmatch '\A(?:[0-9]{1,3}\.){3}[0-9]{1,3}\z' -or @($c.hub_tunnel_ip.Split('.') | Where-Object { [int]$_ -gt 255 }).Count -or $c.hub_tunnel_ip -eq '0.0.0.0') { throw 'Invalid hub tunnel IP.' }
+    if ($c.ssh_authorized_keys -isnot [array] -or -not $c.ssh_authorized_keys.Count) { throw 'SSH authorized keys must be a nonempty array.' }
+    foreach ($key in $c.ssh_authorized_keys) {
+        if ($key -isnot [string] -or $key -notmatch '\A(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}(?: [^\r\n]+)?\z') { throw 'Invalid SSH authorized key.' }
+    }
+    foreach ($flag in @('rdp', 'docker')) { if ($c.features.$flag -isnot [bool]) { throw "Missing boolean feature: $flag." } }
+    if ($null -ne $c.features.rustdesk -and $c.features.rustdesk -isnot [bool]) { throw 'Invalid rustdesk feature.' }
+    return $c
 }
 function Write-Utf8([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false))) }
 function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     $preference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'; $LASTEXITCODE = $null
-        $output = & $Exe @Arguments 2>&1
-        $code = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $preference }
-    if ($null -eq $code -or $code -ne 0) {
-        $name = [IO.Path]::GetFileName($Exe)
-        $detail = ''
-        if ($name -ne 'wg.exe') { $detail = ($output | Out-String).Trim() }
-        throw "External command $name failed (exit $code). $detail"
-    }
+    try { $ErrorActionPreference = 'Continue'; $global:LASTEXITCODE = $null; $output = & $Exe @Arguments 2>&1; $code = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $preference }
+    if ($null -eq $code -or $code -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $code)." }
     return $output
 }
 function Protect-FleetPath([string]$Path) {
-    # Remove explicit grants too: inheritance removal alone can leave an old Everyone grant.
     $acl = Get-Acl -LiteralPath $Path
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($rule) }
+    $inherit = [Security.AccessControl.InheritanceFlags]::None
+    if (Test-Path -LiteralPath $Path -PathType Container) { $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+        $identity = New-Object Security.Principal.SecurityIdentifier($sid)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', $inherit, 'None', 'Allow')))
+    }
     $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
     Set-Acl -LiteralPath $Path -AclObject $acl
-    $grants = @('*S-1-5-32-544:F', '*S-1-5-18:F')
-    if (Test-Path -LiteralPath $Path -PathType Container) { $grants = @('*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F') }
-    Invoke-Native "$env:WINDIR\System32\icacls.exe" (@($Path, '/inheritance:r', '/grant:r') + $grants) | Out-Null
 }
-function Assert-FleetData($Data) {
-    if ($Data.tunnel_ip -notmatch '\A10\.223\.0\.(10[0-9]|1[1-3][0-9]|14[0-9])\z') { throw 'Invalid fleet tunnel IP.' }
-    if ($Data.hub_endpoint -notmatch '\A[a-zA-Z0-9][a-zA-Z0-9.-]*:([0-9]{1,5})\z' -or [int]$Matches[1] -notin 1..65535) { throw 'Invalid hub endpoint.' }
-    if ($Data.hub_public_key -notmatch '\A[A-Za-z0-9+/]{43}=\z' -or [Convert]::FromBase64String($Data.hub_public_key).Length -ne 32) { throw 'Invalid hub public key.' }
-    if ($Data.ssh_authorized_key -notmatch '\A(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}(?: [^\r\n]+)?\z') { throw 'Invalid SSH public key.' }
+function Get-CrowdConf($Config, $Device, [string]$Existing) {
+    $key = $Device.wg_private_key; $address = "$($Device.tunnel_ip)/32"
+    if ($Existing) {
+        $keys = [regex]::Matches($Existing, '(?m)^\s*PrivateKey\s*=\s*(\S+)\s*$')
+        $addresses = [regex]::Matches($Existing, '(?m)^\s*Address\s*=\s*(\S+)\s*$')
+        if ($keys.Count -ne 1 -or $addresses.Count -ne 1) { throw 'Existing tunnel identity is ambiguous; refusing to replace it.' }
+        $key = $keys[0].Groups[1].Value; $address = $addresses[0].Groups[1].Value
+    }
+    if ($key -notmatch '\A[A-Za-z0-9+/]{43}=\z' -or $address -notmatch '\A(?:[0-9]{1,3}\.){3}[0-9]{1,3}/32\z') { throw 'Invalid tunnel identity.' }
+    return "[Interface]`r`nPrivateKey = $key`r`nAddress = $address`r`n`r`n[Peer]`r`nPublicKey = $($Config.hub_public_key)`r`nEndpoint = $($Config.hub_endpoint)`r`nAllowedIPs = $($Config.hub_tunnel_ip)/32`r`nPersistentKeepalive = 25`r`n"
 }
-function Set-FleetFirewall([int]$Port) {
-    $name = "CrowdFleet-TCP-$Port"
-    $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
-    $valid = $false
-    if ($rule) {
-        $address = @($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress)
-        $filter = $rule | Get-NetFirewallPortFilter
-        $valid = ($address.Count -eq 1 -and $address[0] -eq '10.223.0.1' -and $filter.LocalPort -eq "$Port" -and $filter.Protocol -eq 'TCP' -and $rule.Enabled -eq 'True' -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow')
-    }
-    if (-not $valid) {
-        if ($rule) { $rule | Remove-NetFirewallRule }
-        New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress 10.223.0.1 -Profile Any | Out-Null
-    }
-    # Windows' built-in broad allow rules otherwise override the restricted fleet rule.
-    Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True | Where-Object { $_.Name -ne $name } | ForEach-Object {
-        $filter = $_ | Get-NetFirewallPortFilter
-        if (@($filter.LocalPort) -contains "$Port" -or ($Port -eq 3389 -and $_.Name -like 'RemoteDesktop-*') -or ($Port -eq 22 -and $_.Name -like 'OpenSSH-Server-*')) { $_ | Set-NetFirewallRule -RemoteAddress 10.223.0.1 | Out-Null }
+function Set-FleetFirewall([string]$HubIP, [switch]$Force) {
+    Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
+    Get-NetFirewallRule -Name 'RemoteDesktop-*' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
+    foreach ($entry in @(@('SSH', 22), @('RDP', 3389))) {
+        $name = "CrowdFleet-$($entry[0])-HubOnly"; $port = $entry[1]
+        $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+        $valid = $false
+        if ($rule) {
+            $addresses = @($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress)
+            $filter = $rule | Get-NetFirewallPortFilter
+            $valid = $addresses.Count -eq 1 -and $addresses[0] -eq $HubIP -and $filter.LocalPort -eq "$port" -and $filter.Protocol -eq 'TCP' -and $filter.RemotePort -eq 'Any' -and $rule.Enabled -eq 'True' -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow' -and $rule.Profile -eq 'Any'
+        }
+        if ($Force -or -not $valid) {
+            if ($rule) { $rule | Remove-NetFirewallRule }
+            New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -RemoteAddress $HubIP -Profile Any | Out-Null
+        }
     }
 }
 function Write-AgentLog([string]$Message) {
@@ -105,7 +121,13 @@ function Write-AgentLog([string]$Message) {
     Add-Content -LiteralPath $log -Value "$(Get-Date -Format o) $Message" -Encoding UTF8
 }
 function Invoke-AgentStep([string]$Name, [scriptblock]$Action) {
-    try { & $Action; Write-AgentLog "OK $Name" } catch { Write-AgentLog "!! $Name failed: $($_.Exception.Message)" }
+    try { & $Action; Write-AgentLog "OK $Name" } catch { Write-AgentLog "ERROR $Name failed: $($_.Exception.Message)" }
+}
+function Test-ConfigChanged([byte[]]$Next, [byte[]]$Current) {
+    $nextConfig = ConvertFrom-FleetConfig $Next
+    if (-not $Current) { return $true }
+    $currentConfig = ConvertFrom-FleetConfig $Current
+    return $nextConfig.version -gt $currentConfig.version -or [Convert]::ToBase64String($Next) -cne [Convert]::ToBase64String($Current)
 }
 if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = 'Stop'
@@ -114,22 +136,21 @@ $root = Join-Path $env:ProgramData 'CrowdFleet'
 $conf = Join-Path $env:ProgramData 'WireGuard\crowd.conf'
 $wg = Join-Path $env:ProgramFiles 'WireGuard\wg.exe'
 $service = 'WireGuardTunnel$crowd'
-$settings = $null; $release = $null; $accepted = $null; $handshakeAge = $null; $endpoint = $null; $configVersion = $null
-Invoke-AgentStep 'load local state' {
-    $script:settings = Get-Content (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
-    $script:release = Get-Content (Join-Path $root 'agent.version.json') -Raw | ConvertFrom-Json
-    $script:configVersion = $settings.version
-    if (-not (Test-Sha256 ([IO.File]::ReadAllBytes($PSCommandPath)) $release.sha256)) { throw 'Installed agent checksum does not match its manifest.' }
-}
-Invoke-AgentStep 'WireGuard health' {
-    if ((Get-Service $service).Status -ne 'Running') { Start-Service $service }
+$configPath = Join-Path $root 'config.json'
+$handshakeAge = $null; $endpoint = $null; $configVersion = $null
+Invoke-AgentStep '1 tunnel health' {
+    $state = Get-Service $service
+    # WireGuard for Windows does not retry a failed start, so Windows has to bring the tunnel back itself.
+    Invoke-Native sc.exe @('failure', $service, 'reset=', '86400', 'actions=', 'restart/30000/restart/30000/restart/60000') | Out-Null
+    if ($state.Status -ne 'Running') { Start-Service $service }
     $times = @(Invoke-Native $wg @('show', 'crowd', 'latest-handshakes') | ForEach-Object { [long](($_ -split '\s+')[1]) })
+    if (-not $times.Count) { throw 'No WireGuard peer handshake data.' }
     $latest = ($times | Measure-Object -Maximum).Maximum
-    if ($null -eq $latest) { throw 'No WireGuard peer handshake data.' }
-    $script:handshakeAge = [long]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $latest)
-    if ($handshakeAge -gt 300) { Restart-Service $service }
+    $script:handshakeAge = if ($latest -gt 0) { [long]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $latest) } else { $null }
+    # 0 means the hub does not know this peer yet; restarting would achieve nothing.
+    if ($latest -gt 0 -and $handshakeAge -gt 300) { Restart-Service $service }
 }
-Invoke-AgentStep 'endpoint DNS refresh' {
+Invoke-AgentStep '2 endpoint DNS refresh' {
     $text = Get-Content $conf -Raw
     if ($text -notmatch '(?m)^Endpoint\s*=\s*([^:\s]+):([0-9]+)\s*$') { throw 'Missing peer endpoint.' }
     $hostName = $Matches[1]; $port = $Matches[2]
@@ -142,72 +163,59 @@ Invoke-AgentStep 'endpoint DNS refresh' {
     if (@($ips | ForEach-Object { "${_}:$port" }) -notcontains $endpoint) {
         $script:endpoint = "$($ips[0]):$port"
         Invoke-Native $wg @('set', 'crowd', 'peer', $peer, 'endpoint', $endpoint) | Out-Null
-        Restart-Service $service
-        Invoke-Native $wg @('set', 'crowd', 'peer', $peer, 'endpoint', $endpoint) | Out-Null
     }
 }
-Invoke-AgentStep 'SSH firewall' { Set-FleetFirewall 22 }
-Invoke-AgentStep 'RDP firewall' { if ($settings.rdp_supported) { Set-FleetFirewall 3389 } }
-Invoke-AgentStep 'verify config' {
-    $url = [uri]$settings.config_url
-    if ($url.Scheme -ne 'https') { throw 'Config URL must use HTTPS.' }
-    $key = (Get-Content (Join-Path $root 'config-signing-key') -Raw).Trim()
-    try { $payload = Invoke-RestMethod -Uri $url -Headers @{Authorization = "Bearer $key"} -TimeoutSec 30 }
-    catch {
-        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 403) {
-            $quarantine = Join-Path $root 'quarantine'
-            New-Item $quarantine -ItemType Directory -Force | Out-Null
-            Write-Utf8 (Join-Path $quarantine ((Get-Date -Format 'yyyyMMddTHHmmssfffffff') + '.json')) '{"error":"Config access forbidden","status":403}'
-        }
-        throw 'Config request failed; nothing applied.'
-    }
-    $verified = $false
-    try { $bytes = [Text.Encoding]::UTF8.GetBytes((Get-CanonicalJson $payload.data)); $verified = Test-ConfigSignature $bytes $payload.signature $key } catch { $verified = $false }
-    if (-not $verified) {
-        $quarantine = Join-Path $root 'quarantine'
-        New-Item $quarantine -ItemType Directory -Force | Out-Null
-        Write-Utf8 (Join-Path $quarantine ((Get-Date -Format 'yyyyMMddTHHmmssfffffff') + '.json')) ($payload | ConvertTo-Json -Depth 20 -Compress)
-        throw 'Invalid HMAC-SHA256 signature; config quarantined, not applied.'
-    }
-    Assert-FleetData $payload.data
-    $script:accepted = $payload
+Invoke-AgentStep '3 hub-only firewall' {
+    $config = ConvertFrom-FleetConfig ([IO.File]::ReadAllBytes($configPath))
+    Set-FleetFirewall $config.hub_tunnel_ip
 }
-Invoke-AgentStep 'apply verified config' {
-    if ($null -eq $accepted) { return }
+# The startup trigger fires every 2 minutes for half an hour; only one run in ~50 minutes reaches the network.
+# The stamp is written only after a download succeeded, so an offline PC retries on the next tick.
+$lastCheck = Join-Path $root 'last-check'
+$updateDue = -not (Test-Path $lastCheck) -or ((Get-Date).ToUniversalTime() - (Get-Item $lastCheck).LastWriteTimeUtc).TotalMinutes -ge 50
+Invoke-AgentStep '4 signed config' {
+    if (-not $updateDue) { return }
+    $bytes = Get-SignedBytes 'config.json' $Base $root
+    $config = ConvertFrom-FleetConfig $bytes
+    $oldBytes = $null
+    if (Test-Path $configPath) { $oldBytes = [IO.File]::ReadAllBytes($configPath) }
+    if (-not (Test-ConfigChanged $bytes $oldBytes)) { return }
     $text = Get-Content $conf -Raw
-    $next = [regex]::Replace($text, '(?m)^Endpoint\s*=.*$', "Endpoint = $($accepted.data.hub_endpoint)")
-    $next = [regex]::Replace($next, '(?m)^PublicKey\s*=.*$', "PublicKey = $($accepted.data.hub_public_key)")
-    if ($next -ne $text) { Write-Utf8 $conf $next; Protect-FleetPath $conf; Restart-Service $service }
+    $next = Get-CrowdConf $config $null $text
+    if ($next -cne $text) { Write-Utf8 $conf $next; Protect-FleetPath $conf; Restart-Service $service }
     $keys = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
-    if ((Get-Content $keys -Raw).Trim() -ne $accepted.data.ssh_authorized_key) {
-        Write-Utf8 $keys ($accepted.data.ssh_authorized_key + "`r`n"); Protect-FleetPath $keys
+    $nextKeys = ($config.ssh_authorized_keys -join "`r`n") + "`r`n"
+    if (-not (Test-Path $keys) -or (Get-Content $keys -Raw) -cne $nextKeys) {
+        Write-Utf8 $keys $nextKeys; Protect-FleetPath $keys
     }
-    $script:configVersion = $accepted.version
-    $settings.version = $configVersion
-    Write-Utf8 (Join-Path $root 'config.json') ($settings | ConvertTo-Json -Compress)
+    Set-FleetFirewall $config.hub_tunnel_ip
+    [IO.File]::WriteAllBytes($configPath, $bytes)
+    Write-Utf8 (Join-Path $root 'config.version') ([string]$config.version)
 }
-Invoke-AgentStep 'agent self-update' {
-    $updateUrl = New-Object UriBuilder($settings.config_url)
-    $updateUrl.Query = ''; $updateUrl.Path = $updateUrl.Path.TrimEnd('/') + '/agent'
-    $advertised = Invoke-RestMethod -Uri $updateUrl.Uri -TimeoutSec 30
-    if ([version]$advertised.version -le [version]$release.version) { return }
-    if ($advertised.sha256 -ine $release.sha256) { throw 'Agent update differs from the local pin; refresh the repo pin and rerun the installer deliberately.' }
-    $url = [uri]$advertised.url
-    if ($url.Scheme -ne 'https' -or $url.Host -ne 'raw.githubusercontent.com' -or $url.AbsolutePath -notmatch '^/FarisHijazi/crowd-fleet/[^/]+/client/agent\.ps1$') { throw 'Agent update must be a raw crowd-fleet GitHub agent file.' }
+Invoke-AgentStep '5 signed agent update' {
+    if (-not $updateDue) { return }
+    $bytes = Get-SignedBytes 'agent.ps1' $Base $root
+    Write-Utf8 $lastCheck ([DateTimeOffset]::UtcNow.ToString('o'))
+    if ([Convert]::ToBase64String($bytes) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath))) { return }
     $temp = Join-Path $root 'agent.update.ps1'
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $temp -TimeoutSec 60
-        if (-not (Test-Sha256 ([IO.File]::ReadAllBytes($temp)) $advertised.sha256) -or -not (Test-Sha256 ([IO.File]::ReadAllBytes($temp)) $release.sha256)) { throw 'Agent update checksum mismatch; not applied.' }
+        [IO.File]::WriteAllBytes($temp, $bytes)
         $errors = $null; $tokens = $null
         [void][Management.Automation.Language.Parser]::ParseFile($temp, [ref]$tokens, [ref]$errors)
-        if ($errors.Count) { throw 'Agent update has invalid PowerShell syntax.' }
-        Move-Item -LiteralPath $temp -Destination (Join-Path $root 'agent.ps1') -Force
-        $script:release = [pscustomobject]@{version = $advertised.version; sha256 = $advertised.sha256}
-        Write-Utf8 (Join-Path $root 'agent.version.json') ($release | ConvertTo-Json -Compress)
+        if ($errors.Count) { throw 'Signed agent has invalid PowerShell syntax; current agent retained.' }
+        [IO.File]::Replace($temp, $PSCommandPath, $null)
     } finally { if (Test-Path $temp) { Remove-Item -LiteralPath $temp -Force } }
 }
-Invoke-AgentStep 'write status' {
+Invoke-AgentStep '6 status' {
     $state = Get-Service $service -ErrorAction SilentlyContinue
-    $status = [ordered]@{timestamp = [DateTimeOffset]::UtcNow.ToString('o'); service_status = $(if ($state) { "$($state.Status)" } else { 'Missing' }); last_handshake_age = $handshakeAge; endpoint = $endpoint; config_version = $configVersion; agent_version = $release.version}
+    try { $configVersion = (ConvertFrom-FleetConfig ([IO.File]::ReadAllBytes($configPath))).version } catch { Write-AgentLog 'ERROR Cannot read applied config version.' }
+    if ($state -and $state.Status -eq 'Running') {
+        try {
+            $latest = @(Invoke-Native $wg @('show', 'crowd', 'latest-handshakes') | ForEach-Object { [long](($_ -split '\s+')[1]) }) | Measure-Object -Maximum
+            $handshakeAge = if ($null -ne $latest.Maximum) { [long]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $latest.Maximum) } else { $null }
+            $endpoint = (Invoke-Native $wg @('show', 'crowd', 'endpoints') | Select-Object -First 1) -split '\s+' | Select-Object -Last 1
+        } catch { $handshakeAge = $null; $endpoint = $null; Write-AgentLog 'ERROR Cannot read current WireGuard status.' }
+    } else { $handshakeAge = $null; $endpoint = $null }
+    $status = [ordered]@{timestamp = [DateTimeOffset]::UtcNow.ToString('o'); service_state = $(if ($state) { "$($state.Status)" } else { 'Missing' }); handshake_age = $handshakeAge; endpoint = $endpoint; config_version = $configVersion}
     Write-Utf8 (Join-Path $root 'status.json') ($status | ConvertTo-Json -Compress)
 }
