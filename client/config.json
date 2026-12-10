@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "hub_endpoint": "crowd-fleet.fhijazi.com:51820",
+  "hub_public_key": "VGp2gtvJ5fPcCTHwxbaxubuB8FetSbRbHSUbH9bihwg=",
+  "hub_tunnel_ip": "10.222.0.1",
+  "ssh_authorized_keys": [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPvOcL+JEVXUbWJHgGb41bSaYREavye5ztsF8kXYiwbd crowd-fleet operator (ftower)",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMN9OpR/wwtS5cMd2MzrcQqr0wKvK12Q11Gx7+gppe3v farishijazi@fm3.local"
+  ],
+  "features": {
+    "rdp": true,
+    "docker": true,
+    "rustdesk": false
+  }
+}
