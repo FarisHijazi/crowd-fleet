@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == 'site.yml --tags wireguard' ]]
+[[ -n "${ANSIBLE_PRIVATE_KEY_FILE:?}" ]]
+printf 'ansible:%s:%s\n' "$PWD" "$*" >>"$DEPLOY_LOG"
