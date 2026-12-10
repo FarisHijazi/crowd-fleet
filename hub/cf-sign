@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+umask 077
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+key="${CROWD_SIGNING_KEY:-$HOME/.config/crowd-fleet/signing.pem}"
+[[ $# == 0 ]] || { printf 'usage: cf-sign\n' >&2; exit 1; }
+python3 - "$key" "$repo/client/config.json" <<'PY'
+import json
+from pathlib import Path
+import stat
+import sys
+
+try:
+    key = Path(sys.argv[1])
+    if not key.is_file() or stat.S_IMODE(key.stat().st_mode) & ~0o600:
+        raise ValueError('signing key must exist and be no more permissive than 0600')
+    config = json.loads(Path(sys.argv[2]).read_bytes())
+    if not isinstance(config, dict) or config.get('hub_tunnel_ip') != '10.222.0.1':
+        raise ValueError('config hub_tunnel_ip must be 10.222.0.1')
+    if config.get('hub_endpoint') != 'crowd-fleet.fhijazi.com:51820':
+        raise ValueError('config hub_endpoint must be crowd-fleet.fhijazi.com:51820')
+    keys = config.get('ssh_authorized_keys')
+    if not isinstance(keys, list) or any(not isinstance(k, str) or '\n' in k or '\r' in k for k in keys):
+        raise ValueError('ssh_authorized_keys must be an array of single-line strings')
+except (OSError, ValueError) as error:
+    print('cf-sign: ' + (str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError)
+                        else 'missing/unreadable key or invalid config JSON'), file=sys.stderr)
+    sys.exit(1)
+PY
+[[ -f "$repo/client/agent.ps1" ]] || { printf 'cf-sign: missing client/agent.ps1\n' >&2; exit 1; }
+work="$(mktemp -d "$repo/client/.cf-sign-XXXXXXXX")"
+trap 'rm -f -- "$work/public.pem" "$work/config.raw" "$work/agent.raw" "$work/config.sig" "$work/agent.sig"; rmdir -- "$work"' EXIT
+openssl rsa -in "$key" -pubout -out "$work/public.pem" 2>/dev/null
+for artifact in config.json agent.ps1; do
+    name="${artifact%.*}"
+    openssl dgst -sha256 -sign "$key" -out "$work/$name.raw" "$repo/client/$artifact"
+    openssl base64 -A -in "$work/$name.raw" >"$work/$name.sig"
+    printf '\n' >>"$work/$name.sig"
+    openssl dgst -sha256 -verify "$work/public.pem" -signature "$work/$name.raw" "$repo/client/$artifact"
+    openssl dgst -sha256 "$repo/client/$artifact"
+done
+for name in config agent; do
+    chmod 0644 "$work/$name.sig"
+    mv -- "$work/$name.sig" "$repo/client/$name.sig"
+done

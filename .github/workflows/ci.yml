@@ -1,0 +1,38 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  hub:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: bash -n hub/cf-device && bash -n hub/cf-sign && bash -n hub/tests/hub-test.sh
+      - run: shellcheck -S warning hub/cf-device hub/cf-sign hub/tests/hub-test.sh
+      - run: bash hub/tests/hub-test.sh
+
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y openssl
+      - run: |
+          for f in install.ps1 client/agent.ps1 client/tests/client.tests.ps1; do
+            pwsh -NoProfile -Command "\$e=\$null;\$t=\$null;[System.Management.Automation.Language.Parser]::ParseFile('$f',[ref]\$t,[ref]\$e) > \$null; if(\$e.Count){\$e|ForEach-Object{\$_.Message}; exit 1} else {'PARSE OK  $f'}"
+          done
+      - run: pwsh -NoProfile -File client/tests/client.tests.ps1
+
+  signatures:
+    runs-on: ubuntu-latest
+    needs: [hub, client]
+    steps:
+      - uses: actions/checkout@v4
+      # Enforced once the first signed release lands; before that this job only warns.
+      - run: |
+          if ls client/*.sig >/dev/null 2>&1; then
+            bash scripts/verify-release.sh
+          else
+            echo "No signatures yet; signing happens on ftower. This job enforces once client/*.sig exists."
+          fi

@@ -1,0 +1,11 @@
+# Fixture representing deploy.sh output; non-support blocks must survive unchanged.
+wg_tunnel_prefix: "10.222.0"
+wg_peers:
+  - name: lab
+    public_key: "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
+    allowed_ips: "10.222.0.254/32, 192.0.2.0/24"
+  - name: first-other
+    public_key: "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8="
+    allowed_ips: "10.222.0.80/32"
+    guest: true
+port_forwards: []

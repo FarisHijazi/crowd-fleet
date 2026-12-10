@@ -1,0 +1,621 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+umask 077
+
+repo="${CROWD_REPO:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
+state="${CROWD_HOME:-$HOME/.config/crowd-fleet}"
+env_file="${CROWD_FLEET_ENV:-}"
+if [[ -z "$env_file" ]]; then
+    for candidate in "$HOME/Projects/homelab/sites/oci/fleet.env" "$HOME/Projects/cloud-fleet/.env"; do
+        if [[ -f "$candidate" ]]; then env_file="$candidate"; break; fi
+    done
+fi
+[[ -n "$env_file" && -f "$env_file" ]] || { printf 'cf-device: fleet env file not found; set CROWD_FLEET_ENV\n' >&2; exit 1; }
+env_file="$(realpath -- "$env_file")"
+fleet="$(dirname -- "$env_file")"
+[[ "${env_file##*/}" != fleet.env ]] || fleet="$fleet/cloud-fleet"
+
+apply_peers() (
+    set -euo pipefail
+    cd -- "$1"
+    set -a
+    # shellcheck disable=SC1090
+    . "$2"
+    if [[ "${2##*/}" == fleet.env && -f "$(dirname -- "$2")/.env" ]]; then
+        # shellcheck disable=SC1091
+        . "$(dirname -- "$2")/.env"
+    fi
+    set +a
+    # Mirror terraform/env.sh:7-9 and deploy.sh:173-182,194,236 (support-peers).
+    : "${WG_TUNNEL_CIDR:?WG_TUNNEL_CIDR missing}" "${SSH_PRIVATE_KEY_PATH:?SSH_PRIVATE_KEY_PATH missing}"
+    [[ "$WG_TUNNEL_CIDR" == 10.222.0.0/24 && "${SUPPORT_HUB:-arm-1}" == arm-1 ]] || {
+        printf 'cf-device: refusing unexpected tunnel network or support hub\n' >&2; exit 1;
+    }
+    WG_PREFIX="$(printf '%s' "${WG_TUNNEL_CIDR%/*}" | cut -d. -f1-3)"
+    LAB_TUNNEL_IP="${WG_PREFIX}.254"
+    if [[ "${USE_LAB_WG_CONTAINER:-false}" == true ]]; then
+        [[ -f lab-wg/lab.key ]] || { printf 'cf-device: existing lab-wg/lab.key is required; never mint a replacement\n' >&2; exit 1; }
+        LAB_PUBKEY="$(wg pubkey <lab-wg/lab.key)"
+        LAB_ALLOWED="${LAB_TUNNEL_IP}/32${LAB_LAN_CIDR:+, $LAB_LAN_CIDR}"
+    else
+        LAB_PUBKEY="${LAB_WG_PUBLIC_KEY:?LAB_WG_PUBLIC_KEY missing}"
+        LAB_ALLOWED="${LAB_WG_ALLOWED_IPS:?LAB_WG_ALLOWED_IPS missing}"
+    fi
+    export WG_PREFIX LAB_PUBKEY LAB_ALLOWED
+    export ANSIBLE_PRIVATE_KEY_FILE="$SSH_PRIVATE_KEY_PATH"
+    python3 - <<'GENERATE'
+import datetime as dt
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def stop(message):
+    sys.exit('cf-device: ' + message)
+
+
+def section(text):
+    starts = list(re.finditer(r'(?m)^wg_peers:[ \t]*$', text))
+    if len(starts) != 1:
+        stop('expected exactly one generated wg_peers list')
+    start = starts[0].end()
+    end = re.search(r'(?m)^[^\s#]', text[start:])
+    return start, start + end.start() if end else len(text)
+
+
+def blocks(text):
+    start, end = section(text)
+    found = list(re.finditer(r'(?m)^  - name: ([A-Za-z0-9_-]+)[ \t]*$', text[start:end]))
+    result = {}
+    for i, match in enumerate(found):
+        name = match.group(1)
+        if name in result:
+            stop('duplicate generated peer name: ' + name)
+        last = start + found[i + 1].start() if i + 1 < len(found) else end
+        result[name] = text[start + match.start():last]
+    return result
+
+
+def field(block, name):
+    values = re.findall(r'(?m)^    ' + name + r': [\'"]?([^\'"\n]+)[\'"]?[ \t]*$', block)
+    return values[0].strip() if len(values) == 1 else None
+
+
+def replace(path, content, mode):
+    fd, temporary = tempfile.mkstemp(prefix='.cf-peers-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), mode)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+path = Path('ansible/group_vars/all.yml')
+if not path.is_file() or path.is_symlink():
+    stop('existing regular ansible/group_vars/all.yml required; run the fleet setup first')
+original = path.read_bytes()
+text = original.decode()
+mode = path.stat().st_mode & 0o777
+current = blocks(text)
+entries = [''.join(e.split()).split(':') for e in os.environ['SUPPORT_WG_PEERS'].split(';') if e.strip()]
+expected = {name: (key, f'10.222.0.{octet}/32') for name, key, octet in entries}
+for name, block in current.items():
+    if field(block, 'support_hub') is not None and name not in expected:
+        print(f'Warning: stale support peer {name} stays configured; the next full deploy (or the command remove prints) takes it out.')
+for name, (key, address) in expected.items():
+    if name in current and (field(current[name], 'support_hub') != 'arm-1'
+                            or field(current[name], 'public_key') != key
+                            or field(current[name], 'allowed_ips') != address):
+        stop('existing generated block conflicts with SUPPORT_WG_PEERS: ' + name)
+missing = [name for name in expected if name not in current]
+backup = None
+if missing:
+    generated = subprocess.run(['./scripts/gen-wg-peers.sh'], capture_output=True, text=True)
+    if generated.returncode:
+        stop('fleet peer generator failed; no generated configuration changed')
+    fresh = blocks(generated.stdout)
+    additions = []
+    for name in missing:
+        block = fresh.get(name, '')
+        key, address = expected[name]
+        if (field(block, 'support_hub') != 'arm-1' or field(block, 'public_key') != key
+                or field(block, 'allowed_ips') != address):
+            stop('fleet generator did not emit the expected support block for ' + name)
+        additions.append(block.rstrip() + '\n')
+    # all.yml ends the peer list before port_forwards; append within the list, not at EOF.
+    _, end = section(text)
+    changed = text[:end].rstrip('\n') + '\n' + ''.join(additions) + text[end:]
+    timestamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+    backup = Path(str(path) + '.bak-' + timestamp)
+    shutil.copy2(path, backup)
+    replace(path, changed.encode(), mode)
+else:
+    print('All support peers already present; generated configuration unchanged.')
+# deploy.sh:223-231 checks each comma-separated address across every peer class.
+addresses = []
+for value in re.findall(r'(?m)^\s*allowed_ips:[ \t]*(.+)$', path.read_text()):
+    addresses.extend(part.strip() for part in value.strip().strip('\'"').split(',') if part.strip())
+if len(addresses) != len(set(addresses)):
+    if backup:
+        replace(path, backup.read_bytes(), mode)
+    stop('duplicate allowed_ips across WireGuard peers; restored generated configuration; deploy refused')
+if missing:
+    print('Materialised support peers: ' + ', '.join(missing))
+GENERATE
+    cd ansible
+    ansible-playbook site.yml --tags wireguard
+)
+
+print_apply_commands() {
+    printf 'No hub change has run. To materialise the full support list and deploy now:\n'
+    printf '  cf-device %s %s --run\n' "${1:-apply}" "${2:-<name>}"
+    printf 'It restarts wg0 on arm-1 and drops every fleet tunnel for a moment.\n'
+}
+
+command_name="${1:-}"
+shift || true
+run=false
+case "$command_name" in
+    new|list|prune) ;;
+    remove)
+        if [[ $# == 2 && $2 == --run ]]; then run=true; set -- "$1"; fi
+        [[ $# == 1 ]] || { printf 'usage: cf-device remove <name> [--run]\n' >&2; exit 1; }
+        ;;
+    apply|adopt)
+        if [[ "$command_name" == apply && $# == 2 && $2 == --run ]]; then run=true; set -- "$1"; fi
+        if [[ "$command_name" == adopt && $# == 4 && $4 == --run ]]; then run=true; set -- "$1" "$2" "$3"; fi
+        if ! { [[ "$command_name" == apply && $# == 1 ]] || [[ "$command_name" == adopt && $# == 3 ]]; }; then
+            printf 'usage: cf-device apply <name> [--run] | adopt <name> <public-key> <octet> [--run]\nThe name selects the entry to validate; --run materialises the full support list.\n' >&2; exit 1
+        fi
+        if ! grep -q support_hub "$fleet/ansible/roles/wireguard/templates/fleet-guard.nft.j2" 2>/dev/null; then
+            printf 'cf-device: pinned cloud-fleet lacks support_hub in ansible/roles/wireguard/templates/fleet-guard.nft.j2; this old pin silently ignores SUPPORT_WG_PEERS. Update the pin to include support-peers (PR 3) before applying.\n' >&2
+            exit 1
+        fi
+        ;;
+    *) printf 'usage: cf-device new <name> [--octet N] [--rustdesk-password PASSWORD] | list [--live] | remove <name> [--run] | prune | apply <name> [--run] | adopt <name> <public-key> <octet> [--run]\nFor apply, the name selects the entry to validate; --run materialises the full support list.\n' >&2; exit 1 ;;
+esac
+mkdir -p -- "$state"
+exec 9>"$state/devices.lock"
+flock -x 9
+python3 - "$repo" "$state" "$env_file" "$fleet" "$command_name" "$@" <<'PY'
+import base64
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+repo, state, env_file, fleet = map(Path, sys.argv[1:5])
+command, args = sys.argv[5], sys.argv[6:]
+ledger_path = state / 'devices.json'
+device_dir = repo / 'd'
+name_re = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
+id_re = re.compile(r'[a-z0-9]{16}')
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def validate_name(name):
+    if not name_re.fullmatch(name):
+        fail('name must match ^[a-z0-9][a-z0-9-]{0,31}$')
+
+
+def key_valid(key):
+    try:
+        return len(base64.b64decode(key, validate=True)) == 32
+    except (ValueError, TypeError):
+        return False
+
+
+def atomic(path, data, mode):
+    fd, temporary = tempfile.mkstemp(prefix='.cf-device-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), mode)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def save_ledger():
+    atomic(ledger_path, (json.dumps(ledger, indent=2) + '\n').encode(), 0o600)
+
+
+def device_path(record):
+    if record.get('adopted') is True and record['id'] is None:
+        return None
+    if not isinstance(record['id'], str) or not id_re.fullmatch(record['id']):
+        fail('unsafe device id in ledger')
+    path = device_dir / (record['id'] + '.json')
+    if device_dir.is_symlink() or path.is_symlink():
+        fail('refusing a symlink in device path')
+    return path
+
+
+def backup_write(path, data):
+    timestamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+    shutil.copy2(path, str(path) + '.bak-' + timestamp)
+    atomic(path, data, stat.S_IMODE(path.stat().st_mode))
+
+
+def write_peer_value(value):
+    changed = text[:match.start(2)] + value + text[match.end(2):]
+    if changed != text:
+        backup_write(env_file, changed.encode())
+
+
+def deploy_commands():
+    sources = [env_file]
+    if env_file.name == 'fleet.env' and (env_file.parent / '.env').is_file():
+        sources.append(env_file.parent / '.env')
+    load = '; '.join('. ' + shlex.quote(str(path)) for path in sources)
+    print('Tagged deploy command (operator host):')
+    print(f'(set -euo pipefail; cd {shlex.quote(str(fleet))}; set -a; {load}; set +a; '
+          'export ANSIBLE_PRIVATE_KEY_FILE="${SSH_PRIVATE_KEY_PATH:?SSH_PRIVATE_KEY_PATH missing}"; '
+          'cd ansible; ansible-playbook site.yml --tags wireguard)')
+    print('Warning: this restarts wg0 on arm-1 and drops every fleet tunnel for a moment.')
+
+
+def revoke_block(name, write=False):
+    path = fleet / 'ansible/group_vars/all.yml'
+    if not path.is_file() or path.is_symlink():
+        fail('existing regular ansible/group_vars/all.yml required for revocation')
+    original = path.read_text()
+    sections = list(re.finditer(r'(?m)^wg_peers:[ \t]*$', original))
+    if len(sections) != 1:
+        fail('expected exactly one generated wg_peers list')
+    start = sections[0].end()
+    following = re.search(r'(?m)^[^\s#]', original[start:])
+    end = start + following.start() if following else len(original)
+    starts = list(re.finditer(r'(?m)^  - name: ([A-Za-z0-9_-]+)[ \t]*$', original[start:end]))
+    selected = []
+    for i, found in enumerate(starts):
+        first = start + found.start()
+        last = start + starts[i + 1].start() if i + 1 < len(starts) else end
+        if found.group(1) == name:
+            if not re.search(r'(?m)^    support_hub:', original[first:last]):
+                fail('refusing to remove a non-support peer block: ' + name)
+            selected.append((first, last))
+    if len(selected) > 1:
+        fail('duplicate generated peer name; refusing ambiguous revocation')
+    if not write:
+        return
+    if selected:
+        first, last = selected[0]
+        backup_write(path, (original[:first] + original[last:]).encode())
+        print('Removed the exact support-peer block from generated configuration.')
+    else:
+        print('Support-peer block already absent; nothing to remove from generated configuration.')
+
+
+try:
+    # Parse only the literal peer list; reading inventory must not execute shell code.
+    text = env_file.read_text()
+    declarations = re.findall(r'(?m)^[ \t]*(?:export[ \t]+)?SUPPORT_WG_PEERS[ \t]*=', text)
+    matches = list(re.finditer(
+        r'''(?m)^[ \t]*(?:export[ \t]+)?SUPPORT_WG_PEERS[ \t]*=[ \t]*(['"])(.*?)\1[ \t]*(?:\#[^\n]*)?(?:\n|\Z)''',
+        text, re.DOTALL))
+    if len(declarations) > 1 or len(declarations) != len(matches):
+        fail('SUPPORT_WG_PEERS must exist exactly once as a quoted literal in the fleet env file')
+    # Absent means the pin predates support peers: new and list still work, changing the hub does not.
+    declared = bool(matches)
+    match = matches[0] if declared else None
+    value = match.group(2) if declared else ''
+    if not declared and command in ('remove', 'apply', 'adopt'):
+        fail('SUPPORT_WG_PEERS is not declared in the fleet env file; add SUPPORT_WG_PEERS="" first '
+             '(it needs a cloud-fleet pin with support-peers)')
+    if any(char in value for char in '$`\\'):
+        fail('SUPPORT_WG_PEERS must be literal, without shell expansion or escapes')
+    peers = []
+    for entry in value.split(';'):
+        entry = ''.join(entry.split())
+        if not entry:
+            continue
+        parts = entry.split(':')
+        if len(parts) != 3:
+            fail('malformed SUPPORT_WG_PEERS entry')
+        name, key, octet = parts
+        validate_name(name)
+        if not key_valid(key) or not re.fullmatch(r'1[0-4][0-9]', octet):
+            fail('SUPPORT_WG_PEERS has an invalid public key or octet (expected 100-149)')
+        if any(p['name'] == name or p['octet'] == int(octet) or p['key'] == key for p in peers):
+            fail('SUPPORT_WG_PEERS has duplicate names, octets or public keys')
+        peers.append(dict(name=name, key=key, octet=int(octet), entry=entry))
+    ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else []
+    if not isinstance(ledger, list):
+        fail('ledger must be a JSON array')
+    for record in ledger:
+        validate_name(record['name'])
+        device_path(record)
+        if type(record['octet']) is not int or not 100 <= record['octet'] <= 149:
+            fail('invalid octet in ledger')
+    for field in ('id', 'name'):
+        values = [r[field] for r in ledger if r[field] is not None]
+        if len(set(values)) != len(values):
+            fail(f'duplicate {field} in ledger')
+    # A removed device's octet returns to the pool (the hub no longer knows that key);
+    # its NAME stays reserved so a revoked device cannot be impersonated.
+    live_octets = [r['octet'] for r in ledger if r['octet'] is not None and not r.get('removed')]
+    if len(set(live_octets)) != len(live_octets):
+        fail('duplicate octet in ledger')
+
+    if command == 'adopt':
+        name, key, octet = args
+        validate_name(name)
+        if not re.fullmatch(r'[A-Za-z0-9+/]{43}=', key) or not key_valid(key):
+            fail('adopt public key must be 44-character base64 ending in = (32 decoded bytes)')
+        if not re.fullmatch(r'1[0-4][0-9]', octet):
+            fail('adopt octet must be 100-149')
+        octet = int(octet)
+        record = next((r for r in ledger if r['name'] == name), None)
+        peer = next((p for p in peers if p['name'] == name), None)
+        if peer and (peer['key'] != key or peer['octet'] != octet):
+            fail('existing name has a different public key or octet')
+        if record and (record.get('removed') or record['octet'] != octet):
+            fail('existing ledger name is removed or has a different octet')
+        if record and not peer:
+            path = device_path(record)
+            if not path or not path.is_file() or json.loads(path.read_bytes())['wg_public_key'] != key:
+                fail('existing name has a different or unavailable public key')
+        if any(r['name'] != name and not r.get('removed') and r['octet'] == octet for r in ledger + peers):
+            fail('adopt octet already used in ledger or SUPPORT_WG_PEERS')
+        if any(p['name'] != name and p['key'] == key for p in peers):
+            fail('adopt public key already belongs to another support peer')
+        if not peer:
+            entry = f'{name}:{key}:{octet}'
+            replacement = value.rstrip() + (';' if value.strip() and not value.rstrip().endswith(';') else '') + entry
+            write_peer_value(replacement)
+            peers.append(dict(name=name, key=key, octet=octet, entry=entry))
+        if not record:
+            ledger.append(dict(id=None, name=name, octet=octet,
+                               created=dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), adopted=True))
+            save_ledger()
+        command, args = 'apply', [name]
+
+    if command == 'new':
+        if not args:
+            fail('new requires a name')
+        device_base = os.environ.get('CROWD_DEVICE_URL_BASE', '').rstrip('/')
+        git_base = os.environ.get('CROWD_GIT_BASE', 'https://farishijazi.github.io/crowd-fleet').rstrip('/')
+        git_fallback = os.environ.get('CROWD_GIT_FALLBACK', 'https://raw.githubusercontent.com/FarisHijazi/crowd-fleet/main').rstrip('/')
+        for url in (git_base, git_fallback, device_base):
+            if url and not re.fullmatch(r'https://[A-Za-z0-9._~:/%-]+', url):
+                fail('base URLs must be HTTPS URLs without shell metacharacters')
+        if not git_base or not git_fallback:
+            fail('release URLs must not be empty')
+        name, *options = args
+        validate_name(name)
+        octet = None
+        password = None
+        while options:
+            if len(options) < 2:
+                fail('new options require a value')
+            option, argument, *options = options
+            if option == '--octet' and octet is None and re.fullmatch(r'1[0-4][0-9]', argument):
+                octet = int(argument)
+            elif option == '--rustdesk-password' and password is None and argument:
+                password = argument
+            else:
+                fail('invalid or repeated new option; octet must be 100-149')
+        if any(r['name'] == name for r in ledger + peers):
+            fail('name already exists in ledger or SUPPORT_WG_PEERS')
+        used = {r['octet'] for r in ledger + peers}
+        if octet is None:
+            octet = next((n for n in range(100, 150) if n not in used), None)
+        if octet is None or octet in used:
+            fail('no free octet, or requested octet is already used')
+        if device_dir.is_symlink():
+            fail('refusing a symlink for d/')
+        device_dir.mkdir(mode=0o755, exist_ok=True)
+        device_dir.chmod(0o755)
+        with open('/dev/urandom', 'rb') as random:
+            while True:
+                number = int.from_bytes(random.read(10), 'big')
+                alphabet = '0123456789abcdefghjkmnpqrstvwxyz'
+                identity = ''.join(alphabet[(number >> shift) & 31] for shift in range(75, -1, -5))
+                if not any(r['id'] == identity for r in ledger) and not (device_dir / (identity + '.json')).exists():
+                    break
+        private = subprocess.run(['wg', 'genkey'], check=True, capture_output=True).stdout.strip()
+        public = subprocess.run(['wg', 'pubkey'], input=private + b'\n', check=True, capture_output=True).stdout.strip()
+        if not key_valid(private) or not key_valid(public):
+            fail('wg returned an invalid keypair')
+        created = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        record = dict(id=identity, name=name, octet=octet, created=created)
+        device = dict(v=1, id=identity, name=name, tunnel_ip=f'10.222.0.{octet}',
+                      wg_private_key=private.decode(), wg_public_key=public.decode(), created=created)
+        if password is not None:
+            device['rustdesk_password'] = password
+        data = (json.dumps(device, separators=(',', ':')) + '\n').encode()
+        path = device_path(record)
+        atomic(path, data, 0o644)
+        ledger.append(record)
+        try:
+            save_ledger()
+        except Exception:
+            path.unlink()
+            raise
+        print(f'SUPPORT_WG_PEERS entry (public key):\n{name}:{public.decode()}:{octet}\n')
+        def installer(url, option, argument):
+            print(f'powershell -NoProfile -c "irm {url}/install.ps1 -OutFile $env:TEMP\\cf.ps1; '
+                  f'powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\\cf.ps1 -{option} {argument}"')
+        # Nothing serves d/ by default; advertise -Id only for an explicitly configured host.
+        if device_base:
+            print('PC command (-Id; requires install.ps1 and d/ at the configured device host):')
+            installer(device_base, 'Id', identity)
+        print('\nPC command (-Blob; GitHub Pages, no device-file hosting needed):')
+        print('SECRET: the following command encodes the device private key; share only with its owner.')
+        installer(git_base, 'Blob', base64.urlsafe_b64encode(data).decode().rstrip('='))
+        print(f'If Pages is unavailable, substitute this release base in the command: {git_fallback}')
+        print(f'\nThe PC will not connect until cf-device apply {name} --run (or the printed commands) has succeeded.')
+
+    elif command == 'list':
+        if args not in ([], ['--live']):
+            fail('usage: cf-device list [--live]')
+        live = {}
+        if args:
+            prefix = os.environ.get('CROWD_SSH')
+            ssh = shlex.split(prefix) if prefix is not None else [
+                'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-i',
+                str(Path.home() / '.ssh/id_ed25519_oci'), 'debian@84.13.147.220']
+            output = subprocess.run(ssh + ['wg show wg0'], check=True, capture_output=True, text=True, timeout=20).stdout
+            peer = None
+            for line in output.splitlines():
+                line = line.strip()
+                if line.startswith('peer: '):
+                    peer = line[6:]
+                    live[peer] = dict(handshake='never', transfer='not reported')
+                elif peer and line.startswith('latest handshake: '):
+                    live[peer]['handshake'] = line[18:]
+                elif peer and line.startswith('transfer: '):
+                    live[peer]['transfer'] = line[10:]
+        print('NAME\tIP\tSTATE\tID\tPUBLIC KEY' + ('\tLAST HANDSHAKE\tTRANSFER' if args else ''))
+        names = sorted({r['name'] for r in ledger + peers})
+        for name in names:
+            record = next((r for r in ledger if r['name'] == name), None)
+            peer = next((p for p in peers if p['name'] == name), None)
+            status = 'removed' if record and record.get('removed') else ('configured' if peer else 'pending')
+            if record and record.get('removed') and peer:
+                status = 'removed locally; STILL CONFIGURED'
+            if record and peer and record['octet'] != peer['octet']:
+                status += '; OCTET CONFLICT'
+            row = [name, f"10.222.0.{(peer or record)['octet']}", status,
+                   (record['id'] or '-') if record else '-', peer['key'] if peer else '-']
+            if args:
+                detail = live.get(peer['key']) if peer else None
+                row += [detail['handshake'], detail['transfer']] if detail else ['not present', 'not present']
+            print('\t'.join(row))
+
+    elif command in ('remove', 'apply'):
+        if len(args) != 1:
+            fail(f'{command} requires exactly one name')
+        name = args[0]
+        validate_name(name)
+        record = next((r for r in ledger if r['name'] == name), None)
+        peer = next((p for p in peers if p['name'] == name), None)
+        if record is None and peer is None:
+            fail('unknown device name')
+        path = device_path(record) if record else None
+        if command == 'remove':
+            if peer is None:
+                # Never applied: nothing on the hub to revoke; drop the file and ledger entry only.
+                if path and path.exists():
+                    if not path.is_file():
+                        fail('device path is not a regular file')
+                    subprocess.run(['rm', '--', str(path)], check=True)
+                if record:
+                    record['removed'] = record.get('removed') or dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    save_ledger()
+                print('Never applied: no SUPPORT_WG_PEERS entry to revoke; device file removed.')
+            else:
+                entry, key = peer['entry'], peer['key']
+                revoke_block(name)
+                if path and path.exists():
+                    if not path.is_file():
+                        fail('device path is not a regular file')
+                    subprocess.run(['rm', '--', str(path)], check=True)
+                if record:
+                    record['removed'] = record.get('removed') or dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    save_ledger()
+                replacement = ';'.join(e for e in value.split(';') if ''.join(e.split()) != entry)
+                write_peer_value(replacement)
+                revoke_block(name, write=True)
+                print('Removed SUPPORT_WG_PEERS entry: ' + entry)
+                print('The PC stays connected until the tagged deploy succeeds (use --run to run it now).')
+                deploy_commands()
+                print('Emergency one-off, run BY HAND on arm-1; the next fleet deploy converges the removal:')
+                print(f'wg set wg0 peer {key} remove')
+        else:
+            if record and record.get('removed'):
+                fail('cannot apply a removed device')
+            if peer:
+                if record and record['octet'] != peer['octet']:
+                    fail('ledger and SUPPORT_WG_PEERS disagree on octet')
+                if path and path.is_file() and json.loads(path.read_bytes())['wg_public_key'] != peer['key']:
+                    fail('device and SUPPORT_WG_PEERS disagree on public key')
+            else:
+                if not path or not path.is_file():
+                    fail('device file missing or pruned; cannot recover its public key before first apply')
+                device = json.loads(path.read_bytes())
+                key = device['wg_public_key']
+                if (not key_valid(key) or device['id'] != record['id'] or device['name'] != name
+                        or device['tunnel_ip'] != f"10.222.0.{record['octet']}"):
+                    fail('invalid device file or mismatch with ledger')
+                if any(p['octet'] == record['octet'] or p['key'] == key for p in peers):
+                    fail('device octet or public key already belongs to another SUPPORT_WG_PEERS entry')
+                entry = f"{name}:{key}:{record['octet']}"
+                replacement = value.rstrip() + (';' if value.strip() and not value.rstrip().endswith(';') else '') + entry
+                write_peer_value(replacement)
+            print(f'SUPPORT_WG_PEERS contains {name}; no hub change has run yet.')
+            print('Warning: --run restarts wg0 on arm-1 and drops every fleet tunnel for a moment.')
+
+    elif command == 'prune':
+        if args:
+            fail('usage: cf-device prune')
+        if device_dir.is_symlink():
+            fail('refusing a symlink for d/')
+        paths = list(device_dir.iterdir()) if device_dir.exists() else []
+        for path in paths:
+            if not re.fullmatch(r'[a-z0-9]{16}\.json', path.name) or path.is_symlink() or not path.is_file():
+                fail('refusing unsafe entry in d/; expected a regular file named ^[a-z0-9]{16}\\.json$')
+        count = 0
+        for path in paths:
+            if path.stat().st_mtime < time.time() - 24 * 60 * 60:
+                subprocess.run(['rm', '--', str(path)], check=True)
+                count += 1
+        print(f'Pruned {count} device file(s) older than 24 h.')
+except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+    # Never echo exceptions from JSON or subprocesses: those can contain private material.
+    error = sys.exc_info()[1]
+    if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError):
+        print(f'cf-device: {error}', file=sys.stderr)
+    else:
+        print('cf-device: invalid state or operation failed; check file permissions, JSON and command availability', file=sys.stderr)
+    sys.exit(1)
+PY
+
+if [[ "$command_name" == apply || "$command_name" == adopt ]]; then
+    if [[ "$run" == true ]]; then
+        apply_peers "$fleet" "$env_file"
+    else
+        print_apply_commands "$command_name" "${1:-}"
+    fi
+elif [[ "$command_name" == remove && "$run" == true ]]; then
+    (
+        cd -- "$fleet"
+        set -a
+        # shellcheck disable=SC1090
+        . "$env_file"
+        if [[ "${env_file##*/}" == fleet.env && -f "$(dirname -- "$env_file")/.env" ]]; then
+            # shellcheck disable=SC1091
+            . "$(dirname -- "$env_file")/.env"
+        fi
+        set +a
+        export ANSIBLE_PRIVATE_KEY_FILE="${SSH_PRIVATE_KEY_PATH:?SSH_PRIVATE_KEY_PATH missing}"
+        cd ansible
+        ansible-playbook site.yml --tags wireguard
+    )
+    printf 'Tagged revocation deploy succeeded.\n'
+fi
