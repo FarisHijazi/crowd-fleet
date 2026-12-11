@@ -202,10 +202,10 @@ function Get-WireGuardTool {
     $wg = Join-Path $env:ProgramFiles 'WireGuard\wg.exe'
     if (Test-Path $wg) { return $wg }
     $script:scratch = Join-Path $env:TEMP ('CrowdFleet-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $scratch | Out-Null
-    Protect-FleetPath $scratch
-    $msi = Get-WireGuardMsi $scratch
-    $extracted = Join-Path $scratch 'extracted'
+    New-Item -ItemType Directory -Path $script:scratch | Out-Null
+    Protect-FleetPath $script:scratch
+    $msi = Get-WireGuardMsi $script:scratch
+    $extracted = Join-Path $script:scratch 'extracted'
     # Administrative extraction stages only wg.exe; no software is installed before config verification.
     $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList @('/a', ('"' + $msi + '"'), '/qn', '/norestart', ('TARGETDIR="' + $extracted + '"')) -Wait -PassThru
     if ($process.ExitCode -ne 0) { throw "WireGuard MSI extraction failed (exit $($process.ExitCode))." }
@@ -261,22 +261,24 @@ function Install-RustDesk([string]$Password) {
 if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = 'Stop'
 $ConfirmPreference = 'None'
-$logging = $false
-$scratch = $null
+$script:logging = $false
+$script:scratch = $null
+$exitCode = 0
 try {
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        if (-not $PSCommandPath) { throw 'Save install.ps1 to disk before running it.' }
-        $command = "& '" + $PSCommandPath.Replace("'", "''") + "'"
+        $command = '[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; & '
+        if ($PSCommandPath) { $command += "'" + $PSCommandPath.Replace("'", "''") + "'" }
+        else { $command += "([scriptblock]::Create((New-Object Net.WebClient).DownloadString('" + ($Base.TrimEnd('/') + '/install.ps1').Replace("'", "''") + "')))" }
         foreach ($parameterName in $PSBoundParameters.Keys) {
             $value = $PSBoundParameters[$parameterName]
             if ($value -is [Management.Automation.SwitchParameter]) { $command += " -${parameterName}:`$$([bool]$value)" }
             else { $command += " -$parameterName '" + ([string]$value).Replace("'", "''") + "'" }
         }
-        $command += '; if ($?) { exit 0 } else { exit 1 }'
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-        $child = Start-Process powershell -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) -Wait -PassThru
-        exit $child.ExitCode
+        Start-Process powershell -Verb RunAs -ArgumentList @('-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) | Out-Null
+        Write-Output 'Not elevated: continuing in the new Administrator window.'
+        return
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     if ($Base -notmatch '\Ahttps://[^\s"''?#]+\z') { throw '-Base must be an HTTPS base URL without query or fragment.' }
@@ -294,7 +296,7 @@ try {
     New-Item -ItemType Directory -Path $root -Force | Out-Null
     Protect-FleetPath $root
     Save-Device $saved $resolved.Bytes
-    $logging = $true
+    $script:logging = $true
     Write-InstallLog 'Device and signed config validated; applying installation.'
     $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
     if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null }
@@ -417,10 +419,12 @@ try {
     $tunnelIP = [regex]::Match($tunnel, '(?m)^Address = ([^/]+)/32').Groups[1].Value
     Write-InstallLog "Hostname: $env:COMPUTERNAME`nTunnel IP: $tunnelIP`nRun from ftower: ssh -J debian@84.13.147.220 $env:USERNAME@$tunnelIP`nAgent task: CrowdFleet-Agent (verified install: $agentReady)`nRDP: $rdpState`nDocker: $dockerState"
     if ($resolved.Generated) { Write-PeerInstructions $device }
-    if (-not $agentReady) { exit 1 }
+    if (-not $agentReady) { $exitCode = 1 }
 } catch {
     Write-InstallLog "ERROR Installation failed: $($_.Exception.Message)"
-    exit 1
+    $exitCode = 1
 } finally {
-    if ($scratch -and (Test-Path -LiteralPath $scratch)) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    if ($script:scratch -and (Test-Path -LiteralPath $script:scratch)) { Remove-Item -LiteralPath $script:scratch -Recurse -Force }
 }
+# Pasted one-liners run this as a scriptblock, where exit would close the user's window.
+if ($PSCommandPath) { exit $exitCode }

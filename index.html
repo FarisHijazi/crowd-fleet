@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>crowd-fleet setup</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --bg: #fafafa; --muted: #6e6e73; --box: #fff; --line: #d2d2d7; --accent: #0a66c2; --bad: #c62828; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --bg: #161617; --muted: #a1a1a6; --box: #1f1f21; --line: #3a3a3c; --accent: #4da3ff; --bad: #ff6b6b; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  p.lead { color: var(--muted); margin: 0 0 28px; }
+  ol { padding-left: 22px; } li { margin: 0 0 22px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; margin: 10px 0 4px; }
+  label { display: flex; flex-direction: column; font-size: 14px; color: var(--muted); }
+  input { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--box); color: var(--fg); }
+  #name { width: 220px; } #octet { width: 110px; }
+  .err { color: var(--bad); font-size: 14px; min-height: 21px; }
+  .cmd { position: relative; margin-top: 8px; }
+  pre { margin: 0; padding: 14px 16px; padding-right: 96px; background: var(--box); border: 1px solid var(--line); border-radius: 10px; white-space: pre-wrap; word-break: break-all; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  button { position: absolute; top: 10px; right: 10px; font: inherit; font-size: 14px; padding: 6px 14px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  kbd { font: 13px ui-monospace, Consolas, monospace; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--box); }
+  .note { color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>crowd-fleet setup</h1>
+  <p class="lead">Sets up remote support for this Windows PC. It runs once, needs no further input, and you can undo it later.</p>
+  <ol>
+    <li>
+      <strong>Name this PC.</strong>
+      <div class="row">
+        <label>Name (lowercase, letters, digits, hyphens)<input id="name" placeholder="grandma-pc" autocomplete="off" spellcheck="false"></label>
+        <label>Number (100–149, unused)<input id="octet" type="number" min="100" max="149" placeholder="101"></label>
+      </div>
+      <div class="err" id="err"></div>
+    </li>
+    <li>
+      <strong>Open PowerShell as Administrator.</strong>
+      Press <kbd>Win</kbd> + <kbd>X</kbd>, then choose <em>Terminal (Admin)</em> or <em>Windows PowerShell (Admin)</em>, and click Yes.
+    </li>
+    <li>
+      <strong>Copy this command, paste it in that window, and press Enter.</strong>
+      <div class="cmd"><pre id="cmd"></pre><button id="copy" disabled>Copy</button></div>
+    </li>
+    <li>
+      <strong>Finish on ftower.</strong>
+      At the end it prints a line starting with <kbd>hub/cf-device adopt</kbd> and copies the peer entry to the clipboard. Run that line on ftower. The PC connects by itself within two minutes.
+      <p class="note">Installs OpenSSH, WireGuard, Remote Desktop (Pro editions) and Docker Desktop, plus an hourly self-repair task. The firewall stays on and only the support hub can reach SSH and Remote Desktop. Source: <a href="https://github.com/FarisHijazi/crowd-fleet">github.com/FarisHijazi/crowd-fleet</a>.</p>
+    </li>
+  </ol>
+</main>
+<script>
+  const url = 'https://farishijazi.github.io/crowd-fleet/install.ps1';
+  const $ = id => document.getElementById(id);
+  function command(name, octet) {
+    return "Set-ExecutionPolicy Bypass -Scope Process -Force; " +
+      "[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; " +
+      "& ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('" + url + "'))) -Name " + name + " -Octet " + octet;
+  }
+  function render() {
+    const name = $('name').value.trim(), octet = $('octet').value.trim();
+    const nameOk = /^[a-z0-9][a-z0-9-]{0,31}$/.test(name);
+    const octetOk = /^\d+$/.test(octet) && +octet >= 100 && +octet <= 149;
+    $('err').textContent = !name && !octet ? '' : !nameOk ? 'Name: 1–32 lowercase letters, digits or hyphens.' : !octetOk ? 'Number: 100 to 149.' : '';
+    $('cmd').textContent = command(nameOk ? name : '<name>', octetOk ? octet : '<number>');
+    $('copy').disabled = !(nameOk && octetOk);
+  }
+  $('name').addEventListener('input', render);
+  $('octet').addEventListener('input', render);
+  $('copy').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('cmd').textContent);
+    $('copy').textContent = 'Copied';
+    setTimeout(() => { $('copy').textContent = 'Copy'; }, 1500);
+  });
+  render();
+</script>
+</body>
+</html>

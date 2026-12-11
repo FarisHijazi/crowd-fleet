@@ -50,13 +50,15 @@ generates the device's keypair on ftower and hands the PC a single device file:
 `-Blob <base64url>` is an alternative to `-Id`: the same device file inline. It needs no host beyond the
 public repository and is the form to use until something serves `d/`.
 
-**The memorized command.** With `-Name <name> -Octet <n>` the PC generates its **own** keypair, writes its
+**The setup command** (built and copied by `index.html`, served at https://farishijazi.com/crowd-fleet/).
+It is pasted, so it runs as a scriptblock: the installer never calls `exit` there, and when not elevated it
+opens an Administrator window that downloads and runs itself again with the same arguments. With `-Name <name> -Octet <n>` the PC generates its **own** keypair, writes its
 own `device.json`, and completes the whole install. Nothing is copied to the PC. The installer prints the
 `SUPPORT_WG_PEERS` entry (`name:public_key:octet`) and puts it on the clipboard; the operator runs
 `hub/cf-device adopt <name> <public_key> <octet> --run` on ftower, and the hourly agent brings the tunnel up
 by itself:
 ```powershell
-irm https://farishijazi.github.io/crowd-fleet/install.ps1 -OutFile $env:TEMP\cf.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\cf.ps1 -Name grandma-pc -Octet 101
+Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://farishijazi.github.io/crowd-fleet/install.ps1'))) -Name grandma-pc -Octet 101
 ```
 
 Device file (`d/<id>.json`, never committed):
