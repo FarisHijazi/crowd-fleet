@@ -167,6 +167,16 @@ try {
     $ast = [Management.Automation.Language.Parser]::ParseFile($agent, [ref]$tokens, [ref]$errors)
     $steps = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-AgentStep'}, $true))
     Assert-Check ($steps.Count -eq 6) 'agent has exactly six independent steps'
+    if (-not $IsWindows) {
+        $shell = (Get-Process -Id $PID).Path
+        $pasted = "& ([scriptblock]::Create([IO.File]::ReadAllText('$installer'))) -Name test-pc -Octet 101; 'WINDOW-STILL-OPEN'"
+        $output = (& $shell -NoProfile -Command $pasted 2>&1 | Out-String)
+        Assert-Check ($output.Contains('ERROR Installation failed') -and $output.Contains('WINDOW-STILL-OPEN')) 'pasted scriptblock reports failure without closing the window'
+        & $shell -NoProfile -File $installer -Name test-pc -Octet 101 *> $null
+        Assert-Check ($LASTEXITCODE -eq 1) 'file mode still exits 1 on failure'
+    }
+    $page = Get-Content (Join-Path $repo 'index.html') -Raw
+    Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"
 } catch {
     Write-Error $_ -ErrorAction Continue

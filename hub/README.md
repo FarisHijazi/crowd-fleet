@@ -56,12 +56,13 @@ the hub, and the hourly agent. The tunnel is up during the install, so verify fr
 ssh -J debian@84.13.147.220 <windows-user>@10.222.0.<octet> hostname
 ```
 
-### (b) The memorized command — nothing to carry
+### (b) The setup page — nothing to carry
 
-On the PC (elevated PowerShell), one line, works from the public repo alone:
+On the PC open https://farishijazi.com/crowd-fleet/, fill in name and number, copy, and paste into an
+elevated PowerShell. The copied line (Chocolatey's format, so it works on stock Windows PowerShell 5.1):
 
 ```powershell
-irm https://farishijazi.github.io/crowd-fleet/install.ps1 -OutFile $env:TEMP\cf.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\cf.ps1 -Name grandma-pc -Octet 101
+Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://farishijazi.github.io/crowd-fleet/install.ps1'))) -Name grandma-pc -Octet 101
 ```
 
 The PC generates its own keypair, completes the whole install, prints the

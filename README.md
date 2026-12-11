@@ -4,13 +4,14 @@ Non-interactive Windows onboarding for owner-consented family/friend PCs, reache
 WireGuard tunnel on the Oracle fleet hub, with an hourly self-heal agent that applies **RSA-signed**
 updates. The public repo holds no secrets.
 
-## The memorized command
+## The setup command
 
-On the target Windows 10/11 PC, in an **elevated** PowerShell (Run as administrator) — the owner's
+Open https://farishijazi.com/crowd-fleet/ on the PC: it validates the name and number and copies the
+command below with them filled in. On the target Windows 10/11 PC, in an **elevated** PowerShell (Run as administrator) — the owner's
 consent for this PC:
 
 ```powershell
-irm https://farishijazi.github.io/crowd-fleet/install.ps1 -OutFile $env:TEMP\cf.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\cf.ps1 -Name grandma-pc -Octet 101
+Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://farishijazi.github.io/crowd-fleet/install.ps1'))) -Name grandma-pc -Octet 101
 ```
 
 One UAC prompt, then fully unattended. It installs, idempotently:
